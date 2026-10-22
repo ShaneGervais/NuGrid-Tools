@@ -173,6 +173,16 @@ backward Euler a 24 h decay is a single implicit step, X -> X/(1 + lambda t)
 instead of X exp(-lambda t): ~1% of N-13 survives instead of none.
 Bader-Deuflhard controls its own error and sub-steps (F-18 after 24 h within
 ~2% of the analytic value).
+
+And sets `starlib_option = 0`. Decay mode's "weak rates only" filter lives in
+`evaluate_all_rates`, but solver.F90 only re-evaluates rates when T9/rho
+change, which they never do in `do_decay` (fixed T9 = 0.01, rho = 10). So the
+rates actually integrated are the unfiltered ones from network setup at
+`t9_nw_ini` = 7.8e-3 -- below STARLIB's table grid, where its extrapolated
+charged-particle rates are enormous (30Si(p,g) ~ 48 instead of ~1e-40): an
+opt1 decay burned all of Si-30/Ne-20 into S-33 and pushed F-18 past O-18.
+Non-STARLIB rates at that temperature are negligible, and no active STARLIB
+row is a weak rate, so turning STARLIB off changes no decay rate.
 """
 function patch_decay_inputs!(decay_run::AbstractString, decay_time::Real)
     frame = joinpath(decay_run, "ppn_frame.input")
@@ -189,6 +199,8 @@ function patch_decay_inputs!(decay_run::AbstractString, decay_time::Real)
         "decay" => ".true.",
         "decay_time" => fortran_double(decay_time),
         "detailed_balance" => ".false.",
+        "starlib_option" => "0",
+        "starlib_mc_rfac" => ".false.",
     ]))
     write(solver, update_namelist(read(solver, String), [
         "integration_method" => "1",

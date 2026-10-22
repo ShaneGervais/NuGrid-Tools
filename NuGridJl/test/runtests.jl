@@ -533,6 +533,8 @@ end
     @test nl.frame[:ini_filename] == "post_abundance.DAT"
     # backward Euler would take the whole decay_time as one implicit step
     @test nl.solver[:integration_method] == 1
+    # STARLIB's below-grid extrapolation would burn the ejecta (see patch_decay_inputs!)
+    @test nl.physics[:starlib_option] == 0
 end
 
 @testset "PPNRun: decay-only run found from its parent" begin
