@@ -47,7 +47,7 @@
 # Usage:
 #   julia --project=<path to NuGridJl> tools/build_sigma_sweep.jl \
 #       <template_dir> <out_dir> --reaction p,f18,he4,o15 \
-#       [--sigmas -2,-1,1,2] [--options 1,2] [--jobs N] [--dry-run]
+#       [--sigmas -2,-1,1,2] [--options 1,2] [--jobs N] [--dry-run] [--pack]
 
 function usage()
     println("""
@@ -114,6 +114,8 @@ Options (exactly one of the first four is required):
   --options N,...         starlib_option values to sweep (default: 1,2)
   --jobs N, -j N           Number of ppn.exe runs in parallel (default: 4)
   --dry-run                Build directories without launching ppn.exe
+  --pack                   Pack each finished run (flux_*.DAT -> flux.h5, keep only
+                           first/last iso_massf; see pack_run.jl)
   -h, --help                Show this help
 
 Examples:
@@ -273,7 +275,7 @@ end
 # run directory construction
 # ---------------------------------------------------------------------------
 
-const _STALE_OUTPUT_RE = r"^(iso_massf.*\.DAT|flux_.*\.DAT|x-time\.dat|OUT|fort\.6|run\.log)$"i
+const _STALE_OUTPUT_RE = r"^(iso_massf.*\.DAT|flux_.*\.DAT|flux\.h5.*|x-time\.dat|OUT|fort\.6|run\.log)$"i
 
 function _find_npdata_dir(template_dir::AbstractString)
     for candidate in (joinpath(template_dir, "NPDATA"), joinpath(template_dir, "..", "NPDATA"))
@@ -436,7 +438,7 @@ sigma_label(sigma::Real) = string(isinteger(sigma) ? Int(sigma) : sigma) * "sigm
 """
     build_sigma_sweep(template_dir, out_dir, target_species;
                        sigmas = [-2, -1, 1, 2], options = [1, 2],
-                       jobs = 4, dry_run = false) -> Vector{String}
+                       jobs = 4, dry_run = false, pack = false) -> Vector{String}
 
 Build `out_dir/baseline_opt<N>/ppn/` and `out_dir/run_<sigma>sigma_opt<N>/ppn/`
 for every `N` in `options` and `sigma` in `sigmas` (see `build_run!`), then
@@ -445,7 +447,7 @@ for every `N` in `options` and `sigma` in `sigmas` (see `build_run!`), then
 """
 function build_sigma_sweep(template_dir::AbstractString, out_dir::AbstractString,
                             target_species::Vector{String}; sigmas::Vector{<:Real} = [-2, -1, 1, 2],
-                            options::Vector{<:Integer} = [1, 2], jobs::Integer = 4, dry_run::Bool = false)
+                            options::Vector{<:Integer} = [1, 2], jobs::Integer = 4, dry_run::Bool = false, pack::Bool = false)
     run_dirs = String[]
     for option in options
         baseline_dir = joinpath(out_dir, "baseline_opt$option")
@@ -459,7 +461,7 @@ function build_sigma_sweep(template_dir::AbstractString, out_dir::AbstractString
     end
 
     if !dry_run
-        results = run_parallel(run_dirs; jobs)
+        results = run_parallel(run_dirs; jobs, pack)
         failed = [dir for (dir, ok) in results if !ok]
         isempty(failed) || @warn "some sigma-sweep runs failed" failed
     end
@@ -470,7 +472,7 @@ end
 """
     build_flat_factor_sweep(template_dir, out_dir, reaction_index; base_factor = 10.0,
                              sigmas = [-2, -1, 1, 2], options = [1, 2],
-                             jobs = 4, dry_run = false) -> Vector{String}
+                             jobs = 4, dry_run = false, pack = false) -> Vector{String}
 
 Build a blanket-factor-uncertainty sweep for one reaction that has no
 STARLIB (or other tabulated) uncertainty to draw on — Iliadis (2002)'s own
@@ -494,7 +496,7 @@ them via `run_parallel`. Returns the `ppn/` directories built.
 """
 function build_flat_factor_sweep(template_dir::AbstractString, out_dir::AbstractString, reaction_index::Integer;
                                   base_factor::Real = 10.0, sigmas::Vector{<:Real} = [-2, -1, 1, 2],
-                                  options::Vector{<:Integer} = [1, 2], jobs::Integer = 4, dry_run::Bool = false)
+                                  options::Vector{<:Integer} = [1, 2], jobs::Integer = 4, dry_run::Bool = false, pack::Bool = false)
     run_dirs = String[]
     for option in options
         baseline_dir = joinpath(out_dir, "baseline_opt$option")
@@ -508,7 +510,7 @@ function build_flat_factor_sweep(template_dir::AbstractString, out_dir::Abstract
     end
 
     if !dry_run
-        results = run_parallel(run_dirs; jobs)
+        results = run_parallel(run_dirs; jobs, pack)
         failed = [dir for (dir, ok) in results if !ok]
         isempty(failed) || @warn "some flat-factor-sweep runs failed" failed
     end
@@ -538,7 +540,7 @@ end
 """
     build_batch_flat_factor_sweep(template_dir, out_dir_root, reactions;
                                    base_factor = 10.0, sigmas = [-2, -1, 1, 2],
-                                   options = [1, 2], jobs = 4, dry_run = false) -> Dict{String,Vector{String}}
+                                   options = [1, 2], jobs = 4, dry_run = false, pack = false) -> Dict{String,Vector{String}}
 
 Build a [`build_flat_factor_sweep`](@ref) at `out_dir_root/<name>/` for every
 `(name, reaction_index)` pair in `reactions` (see
@@ -549,12 +551,12 @@ Returns a `name => run_dirs` `Dict`.
 function build_batch_flat_factor_sweep(template_dir::AbstractString, out_dir_root::AbstractString,
                                         reactions::Vector{<:Pair}; base_factor::Real = 10.0,
                                         sigmas::Vector{<:Real} = [-2, -1, 1, 2], options::Vector{<:Integer} = [1, 2],
-                                        jobs::Integer = 4, dry_run::Bool = false)
+                                        jobs::Integer = 4, dry_run::Bool = false, pack::Bool = false)
     results = Dict{String,Vector{String}}()
     for (i, (name, index)) in enumerate(reactions)
         println("[$i/$(length(reactions))] building $name (index $index) ...")
         out_dir = joinpath(out_dir_root, name)
-        results[name] = build_flat_factor_sweep(template_dir, out_dir, index; base_factor, sigmas, options, jobs, dry_run)
+        results[name] = build_flat_factor_sweep(template_dir, out_dir, index; base_factor, sigmas, options, jobs, dry_run, pack)
     end
     return results
 end
@@ -585,7 +587,7 @@ end
 """
     build_batch_sigma_sweep(template_dir, out_dir_root, reactions;
                              sigmas = [-2, -1, 1, 2], options = [1, 2],
-                             jobs = 4, dry_run = false) -> Dict{String,Vector{String}}
+                             jobs = 4, dry_run = false, pack = false) -> Dict{String,Vector{String}}
 
 Build a [`build_sigma_sweep`](@ref) at `out_dir_root/<name>/` for every
 `(name, species)` pair in `reactions` (see [`read_reactions_file`](@ref)),
@@ -599,12 +601,12 @@ a `name => run_dirs` `Dict`.
 """
 function build_batch_sigma_sweep(template_dir::AbstractString, out_dir_root::AbstractString,
                                   reactions::Vector{<:Pair}; sigmas::Vector{<:Real} = [-2, -1, 1, 2],
-                                  options::Vector{<:Integer} = [1, 2], jobs::Integer = 4, dry_run::Bool = false)
+                                  options::Vector{<:Integer} = [1, 2], jobs::Integer = 4, dry_run::Bool = false, pack::Bool = false)
     results = Dict{String,Vector{String}}()
     for (i, (name, species)) in enumerate(reactions)
         println("[$i/$(length(reactions))] building $name ...")
         out_dir = joinpath(out_dir_root, name)
-        results[name] = build_sigma_sweep(template_dir, out_dir, species; sigmas, options, jobs, dry_run)
+        results[name] = build_sigma_sweep(template_dir, out_dir, species; sigmas, options, jobs, dry_run, pack)
     end
     return results
 end
@@ -618,7 +620,7 @@ function parse_real_list(text::AbstractString)
 end
 
 if abspath(PROGRAM_FILE) == (@__FILE__)
-    let jobs = 4, dry_run = false, reaction_arg = nothing, reactions_file = nothing,
+    let jobs = 4, dry_run = false, pack = false, reaction_arg = nothing, reactions_file = nothing,
         rate_index_arg = nothing, rate_index_file = nothing, base_factor = 10.0,
         sigmas = Float64[-2, -1, 1, 2], options = Int[1, 2], positional = String[], i = 1
 
@@ -655,6 +657,8 @@ if abspath(PROGRAM_FILE) == (@__FILE__)
                 jobs = parse(Int, ARGS[i + 1]); i += 2
             elseif a == "--dry-run"
                 dry_run = true; i += 1
+            elseif a == "--pack"
+                pack = true; i += 1
             elseif startswith(a, "-")
                 println(stderr, "Unknown option: $a\n")
                 usage(); exit(1)
@@ -679,17 +683,17 @@ if abspath(PROGRAM_FILE) == (@__FILE__)
         template_dir, out_dir = positional
         if reactions_file !== nothing
             reactions = read_reactions_file(reactions_file)
-            results = build_batch_sigma_sweep(template_dir, out_dir, reactions; sigmas, options, jobs, dry_run)
+            results = build_batch_sigma_sweep(template_dir, out_dir, reactions; sigmas, options, jobs, dry_run, pack)
             println(length(results), " reaction(s) built under ", out_dir)
         elseif reaction_arg !== nothing
-            built = build_sigma_sweep(template_dir, out_dir, reaction_arg; sigmas, options, jobs, dry_run)
+            built = build_sigma_sweep(template_dir, out_dir, reaction_arg; sigmas, options, jobs, dry_run, pack)
             println(length(built), " run(s) built at ", out_dir)
         elseif rate_index_file !== nothing
             reactions = read_flat_factor_reactions_file(rate_index_file)
-            results = build_batch_flat_factor_sweep(template_dir, out_dir, reactions; base_factor, sigmas, options, jobs, dry_run)
+            results = build_batch_flat_factor_sweep(template_dir, out_dir, reactions; base_factor, sigmas, options, jobs, dry_run, pack)
             println(length(results), " reaction(s) built under ", out_dir)
         else
-            built = build_flat_factor_sweep(template_dir, out_dir, rate_index_arg; base_factor, sigmas, options, jobs, dry_run)
+            built = build_flat_factor_sweep(template_dir, out_dir, rate_index_arg; base_factor, sigmas, options, jobs, dry_run, pack)
             println(length(built), " run(s) built at ", out_dir)
         end
     end

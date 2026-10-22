@@ -4,6 +4,9 @@
 # external process), which NuGridJl itself never does. `include` this from
 # another tools/ script.
 
+# pack_run! for `pack = true`; guarded so a script that already included it can include this too
+@isdefined(pack_run!) || include(joinpath(@__DIR__, "pack_run.jl"))
+
 """
     pin_single_threaded_blas!()
 
@@ -21,7 +24,7 @@ function pin_single_threaded_blas!()
 end
 
 """
-    run_parallel(dirs; jobs = 4, exe = "./ppn.exe", verbose = true) -> Vector{Tuple{String,Bool}}
+    run_parallel(dirs; jobs = 4, exe = "./ppn.exe", verbose = true, pack = false) -> Vector{Tuple{String,Bool}}
 
 Run `exe` in every directory in `dirs`, up to `jobs` at a time (concurrency is
 via `@async` tasks, not OS threads — appropriate here since the work is
@@ -35,9 +38,14 @@ starts and each time one finishes (`[k/n]`, elapsed time, ok/FAILED), plus a
 final summary line with total wall-clock time once every run is done —
 useful for a sweep of this size (minutes to hours) where otherwise the CLI
 gives no sign of progress until everything finishes at once.
+
+With `pack = true`, each successful run is packed by [`pack_run!`](@ref) as
+soon as it finishes (fluxes into `flux.h5`, only the first/last iso_massf
+kept), so a big sweep never holds every run's full output at once. A run that
+fails to pack keeps all its files and still counts as a success.
 """
 function run_parallel(dirs; jobs::Integer = 4, exe::AbstractString = "./ppn.exe",
-                       verbose::Bool = true)
+                       verbose::Bool = true, pack::Bool = false)
     pin_single_threaded_blas!()
     n = length(dirs)
     results = fill(false, n)
@@ -68,12 +76,21 @@ function run_parallel(dirs; jobs::Integer = 4, exe::AbstractString = "./ppn.exe"
                 false
             end
             results[i] = ok
+            packed = ""
+            if ok && pack
+                r = try
+                    pack_run!(dir)
+                catch err
+                    (status = :failed, message = sprint(showerror, err))
+                end
+                packed = r.status === :packed ? ", packed" : ", pack $(r.status): $(r.message)"
+            end
             if verbose
                 run_elapsed = round(time() - run_start; digits = 1)
                 lock(progress_lock) do
                     finished += 1
                     status = ok ? "ok" : "FAILED"
-                    println("[$finished/$n done] $(basename(dir)) $status ($(run_elapsed)s)")
+                    println("[$finished/$n done] $(basename(dir)) $status ($(run_elapsed)s$packed)")
                 end
             end
         end

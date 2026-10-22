@@ -5,9 +5,30 @@
 # `iniab_*.dat` initial-abundance / `trajectory.input` input files.  Every reader
 # returns a typed value, not a bag of parallel arrays.
 
-"Parse a Fortran real, tolerating `D`/`d` exponents (`\"1.00D-03\"` → `1.0e-3`)."
+const _ELESS_EXP_RE = r"^([-+]?(?:\d+\.?\d*|\.\d+))([-+]\d+)$"
+
+"""
+    tryparse_fortran(s) -> Union{Float64,Nothing}
+
+Parse a Fortran real, tolerating `D`/`d` exponents (`\"1.00D-03\"` → `1.0e-3`)
+and the E-less three-digit exponents Fortran's `ES` edit descriptor writes once
+|exponent| > 99 (`\"1.87547-100\"` → `1.87547e-100`).  `nothing` if unparseable.
+"""
+function tryparse_fortran(s::AbstractString)
+    v = tryparse(Float64, s)
+    v === nothing || return v
+    t = replace(strip(String(s)), r"[DdEe]" => "E")
+    v = tryparse(Float64, t)
+    v === nothing || return v
+    m = match(_ELESS_EXP_RE, t)
+    return m === nothing ? nothing : tryparse(Float64, m.captures[1] * "E" * m.captures[2])
+end
+
+"Parse a Fortran real (see [`tryparse_fortran`](@ref)); throws `ArgumentError` if unparseable."
 function parse_fortran(s::AbstractString)
-    return parse(Float64, replace(strip(String(s)), r"[DdEe]" => "E"))
+    v = tryparse_fortran(s)
+    v === nothing && throw(ArgumentError("cannot parse $(repr(s)) as a Fortran real"))
+    return v
 end
 
 # ---------------------------------------------------------------------------
@@ -124,32 +145,52 @@ and end `Isotope`s, and `:flux` (dY/dt), `:energy`, `:timescale`.  The flow runs
 from the first reactant (k1) to the last product (k7), matching the file layout.
 """
 function read_fluxes(path::AbstractString)
-    rows = NamedTuple[]
+    t = read_flux_table(path)
+    isempty(t.index) && throw(ArgumentError("no flux rows parsed from $path"))
+    return _flux_dataframe(t.index, t.participants[:, 1], t.participants[:, 2],
+                           t.participants[:, 7], t.participants[:, 8],
+                           t.flux, t.energy, t.timescale)
+end
+
+"""
+    read_flux_table(path) -> NamedTuple
+
+Lossless parse of one `flux_NNNNN.DAT`: `index::Vector{Int}`, an `nreac × 8`
+`participants::Matrix{Int}` holding the Z/A of all four nuclides in file order
+(`Z_k1, A_k1, Z_k3, A_k3, Z_k5, A_k5, Z_k7, A_k7`), and the `flux`, `energy`
+and `timescale` columns (`NaN` where a value can't be parsed).
+[`read_fluxes`](@ref) is the analysis-friendly view of the same data.
+"""
+function read_flux_table(path::AbstractString)
+    index = Int[]; participants = Int[]
+    flux = Float64[]; energy = Float64[]; timescale = Float64[]
     for raw in eachline(path)
         line = strip(raw)
         (isempty(line) || startswith(line, "#")) && continue
         p = split(line)
         length(p) < 12 && continue
-        vals = tryparse.(Float64, p[1:9])
+        vals = tryparse.(Int, p[1:9])
         any(isnothing, vals) && continue
-        idx = Int(round(vals[1]))
-        z1, a1 = Int(round(vals[2])), Int(round(vals[3]))
-        z7, a7 = Int(round(vals[8])), Int(round(vals[9]))
-        flux = tryparse(Float64, p[10]); flux === nothing && continue
-        energy = tryparse(Float64, p[11])
-        timescale = tryparse(Float64, p[12])
-        push!(rows, (
-            index = idx,
-            z_start = z1, a_start = a1, n_start = a1 - z1,
-            z_end = z7, a_end = a7, n_end = a7 - z7,
-            reactant = Isotope(z1, a1), product = Isotope(z7, a7),
-            flux = flux,
-            energy = energy === nothing ? NaN : energy,
-            timescale = timescale === nothing ? NaN : timescale,
-        ))
+        fx = tryparse_fortran(p[10]); fx === nothing && continue
+        push!(index, vals[1])
+        append!(participants, vals[2:9])
+        push!(flux, fx)
+        push!(energy, something(tryparse_fortran(p[11]), NaN))
+        push!(timescale, something(tryparse_fortran(p[12]), NaN))
     end
-    isempty(rows) && throw(ArgumentError("no flux rows parsed from $path"))
-    return DataFrame(rows)
+    return (index = index, participants = permutedims(reshape(participants, 8, :)),
+            flux = flux, energy = energy, timescale = timescale)
+end
+
+function _flux_dataframe(index, z1, a1, z7, a7, flux, energy, timescale)
+    z1 = Int.(z1); a1 = Int.(a1); z7 = Int.(z7); a7 = Int.(a7)
+    return DataFrame(
+        index = Int.(index),
+        z_start = z1, a_start = a1, n_start = a1 .- z1,
+        z_end = z7, a_end = a7, n_end = a7 .- z7,
+        reactant = Isotope.(z1, a1), product = Isotope.(z7, a7),
+        flux = Float64.(flux), energy = Float64.(energy), timescale = Float64.(timescale),
+    )
 end
 
 # ---------------------------------------------------------------------------
@@ -197,20 +238,42 @@ function read_xtime(path::AbstractString)
         iso === nothing || push!(species, iso)
     end
 
-    data = readdlm(path; comments = true, comment_char = '#')
-    ncols = size(data, 2)
+    # parsed by hand rather than readdlm: x-time.dat can hold E-less Fortran
+    # exponents ("1.2-100"), which readdlm leaves as strings
+    rows = Vector{Float64}[]
+    for raw in eachline(path)
+        s = strip(raw)
+        (isempty(s) || startswith(s, "#")) && continue
+        push!(rows, [parse_fortran(t) for t in split(s)])
+    end
+    isempty(rows) && throw(ArgumentError("no data rows found in $path"))
+    ncols = minimum(length, rows)
     nspecies = min(length(species), ncols - 6)
     species = species[1:nspecies]
 
-    Xmat = Float64.(data[:, 7:(6 + nspecies)])
+    data = reduce(vcat, (permutedims(r[1:(6 + nspecies)]) for r in rows))
     idx = Dict(iso => j for (j, iso) in enumerate(species))
     return XTime(
         Int.(round.(data[:, 1])),
-        Float64.(data[:, 2]),
-        Float64.(data[:, 3]),
-        Float64.(data[:, 4]),
-        species, Xmat, idx,
+        data[:, 2],
+        data[:, 3],
+        data[:, 4],
+        species, data[:, 7:(6 + nspecies)], idx,
     )
+end
+
+"""
+    Abundances(xt::XTime, cycle) -> Abundances
+
+One cycle's row of `x-time.dat` as an `Abundances`, the same values
+`iso_massfNNNNN.DAT` holds for that cycle (both are written `ES12.5`; mass
+fractions are floored at `1e-99` here the way ppn floors them in iso_massf).
+"""
+function Abundances(xt::XTime, cycle::Integer)
+    row = findfirst(==(cycle), xt.cycle)
+    row === nothing && throw(ArgumentError("cycle $cycle not in x-time.dat"))
+    return Abundances(xt.cycle[row], xt.time[row], xt.t9[row], xt.rho[row],
+                      copy(xt.iso), max.(xt.X[row, :], 1e-99))
 end
 
 Base.length(xt::XTime) = length(xt.cycle)

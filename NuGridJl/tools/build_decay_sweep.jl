@@ -44,7 +44,7 @@ include(joinpath(@__DIR__, "namelist_utils.jl"))
 
 using Printf
 
-const _STALE_OUTPUT_RE = r"^(iso_massf.*\.DAT|flux_.*\.DAT|x-time\.dat|OUT|fort\.6|run\.log)$"i
+const _STALE_OUTPUT_RE = r"^(iso_massf.*\.DAT|flux_.*\.DAT|flux\.h5.*|x-time\.dat|OUT|fort\.6|run\.log)$"i
 
 function _copy_template!(template_dir::AbstractString, dest_dir::AbstractString)
     mkpath(dest_dir)
@@ -202,7 +202,7 @@ end
 
 """
     build_decay_sweep(baseline_dir, out_dir, decay_times;
-                       jobs = 4, dry_run = false) -> Vector{Pair{String,Float64}}
+                       jobs = 4, dry_run = false, pack = false) -> Vector{Pair{String,Float64}}
 
 For each `(label, seconds)` pair in `decay_times`, build `out_dir/decay_<label>/`
 from `baseline_dir` via [`build_decay_run!`](@ref). Unless `dry_run`, runs
@@ -211,7 +211,7 @@ all of them via [`run_parallel`](@ref). Read a result back with
 built.
 """
 function build_decay_sweep(baseline_dir::AbstractString, out_dir::AbstractString,
-                            decay_times::Vector{<:Pair}; jobs::Integer = 4, dry_run::Bool = false)
+                            decay_times::Vector{<:Pair}; jobs::Integer = 4, dry_run::Bool = false, pack::Bool = false)
     built = Pair{String,Float64}[]
     for (label, seconds) in decay_times
         dest = joinpath(out_dir, "decay_$(label)")
@@ -221,7 +221,7 @@ function build_decay_sweep(baseline_dir::AbstractString, out_dir::AbstractString
 
     if !dry_run
         dirs = first.(built)
-        results = run_parallel(dirs; jobs)
+        results = run_parallel(dirs; jobs, pack)
         for (dir, ok) in results
             ok || @warn "decay run failed" dir
         end
@@ -253,7 +253,7 @@ end
 
 """
     decay_run_tree(source_tree_dir, out_dir, decay_time;
-                    jobs = 4, dry_run = false) -> Vector{String}
+                    jobs = 4, dry_run = false, pack = false) -> Vector{String}
 
 Mirror an entire `build_sweep.jl` output (`source_tree_dir`, discovered via
 [`discover_ppn_runs`](@ref) -- `baseline/` plus every `<reaction>/
@@ -267,7 +267,7 @@ the built directories (mirroring `discover_ppn_runs(source_tree_dir)`
 1:1, same relative paths under `out_dir`).
 """
 function decay_run_tree(source_tree_dir::AbstractString, out_dir::AbstractString,
-                         decay_time::Real; jobs::Integer = 4, dry_run::Bool = false)
+                         decay_time::Real; jobs::Integer = 4, dry_run::Bool = false, pack::Bool = false)
     sources = discover_ppn_runs(source_tree_dir)
     isempty(sources) && throw(ArgumentError("no ppn.exe found anywhere under $source_tree_dir"))
 
@@ -279,7 +279,7 @@ function decay_run_tree(source_tree_dir::AbstractString, out_dir::AbstractString
     end
 
     if !dry_run
-        results = run_parallel(built; jobs)
+        results = run_parallel(built; jobs, pack)
         for (dir, ok) in results
             ok || @warn "decay run failed" dir
         end
@@ -367,6 +367,8 @@ Options:
   --decay-time SECONDS     (tree mode, required) single decay time in seconds
   --jobs N, -j N           Number of ppn.exe runs in parallel (default: 4)
   --dry-run                Build directories without launching ppn.exe
+  --pack                   Pack each finished run (flux_*.DAT -> flux.h5, keep only
+                           first/last iso_massf; see pack_run.jl)
   -h, --help                Show this help
 
 Examples:
@@ -378,7 +380,7 @@ Examples:
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    let jobs = 4, dry_run = false, times_arg = nothing, decay_time_arg = nothing,
+    let jobs = 4, dry_run = false, pack = false, times_arg = nothing, decay_time_arg = nothing,
         positional = String[], i = 1
 
         if isempty(ARGS) || ARGS[1] in ("-h", "--help")
@@ -402,6 +404,8 @@ if abspath(PROGRAM_FILE) == @__FILE__
                 jobs = parse(Int, ARGS[i + 1]); i += 2
             elseif a == "--dry-run"
                 dry_run = true; i += 1
+            elseif a == "--pack"
+                pack = true; i += 1
             elseif startswith(a, "-")
                 println(stderr, "Unknown option: $a\n")
                 usage(); exit(1)
@@ -417,11 +421,11 @@ if abspath(PROGRAM_FILE) == @__FILE__
 
         if mode == "times"
             times_arg === nothing && (println(stderr, "times mode requires --times.\n"); usage(); exit(1))
-            built = build_decay_sweep(source, out_dir, parse_times(times_arg); jobs, dry_run)
+            built = build_decay_sweep(source, out_dir, parse_times(times_arg); jobs, dry_run, pack)
             println(length(built), " decay run(s) at ", source, " -> ", out_dir)
         else
             decay_time_arg === nothing && (println(stderr, "tree mode requires --decay-time.\n"); usage(); exit(1))
-            built = decay_run_tree(source, out_dir, decay_time_arg; jobs, dry_run)
+            built = decay_run_tree(source, out_dir, decay_time_arg; jobs, dry_run, pack)
             println(length(built), " decayed run(s) mirrored from ", source, " -> ", out_dir)
         end
     end

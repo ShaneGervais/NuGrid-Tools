@@ -8,7 +8,7 @@
 # No per-reaction baseline is built; compare against the option's own run_opt<N> baseline.
 #
 # Usage: julia --project=<NuGridJl> build_factor_sweep.jl <template_dir> <out_dir_root>
-#            --rate-index-file FILE [--factors 0.01,0.1,0.5,2,10,100] [--options 0] [--jobs N] [--dry-run]
+#            --rate-index-file FILE [--factors 0.01,0.1,0.5,2,10,100] [--options 0] [--jobs N] [--dry-run] [--pack]
 
 include("build_sigma_sweep.jl")
 
@@ -20,7 +20,7 @@ function build_factor_sweep(template_dir, out_dir, index::Integer; factors, opti
 end
 
 if abspath(PROGRAM_FILE) == (@__FILE__)
-    let file = nothing, factors = [0.01, 0.1, 0.5, 2.0, 10.0, 100.0], options = [0], jobs = 4, dry_run = false,
+    let file = nothing, factors = [0.01, 0.1, 0.5, 2.0, 10.0, 100.0], options = [0], jobs = 4, dry_run = false, pack = false,
         positional = String[], i = 1
         while i <= length(ARGS)
             a = ARGS[i]
@@ -29,6 +29,7 @@ if abspath(PROGRAM_FILE) == (@__FILE__)
             elseif a == "--options"; options = parse_int_list(ARGS[i+1]); i += 2
             elseif a in ("--jobs", "-j"); jobs = parse(Int, ARGS[i+1]); i += 2
             elseif a == "--dry-run"; dry_run = true; i += 1
+            elseif a == "--pack"; pack = true; i += 1
             elseif a in ("-h", "--help"); println("see the header of build_factor_sweep.jl"); exit(0)
             else push!(positional, a); i += 1 end
         end
@@ -41,7 +42,7 @@ if abspath(PROGRAM_FILE) == (@__FILE__)
             append!(all_dirs, build_factor_sweep(template_dir, joinpath(out_root, name), index; factors, option))
         end
         if !dry_run
-            results = run_parallel(all_dirs; jobs)
+            results = run_parallel(all_dirs; jobs, pack)
             failed = [d for (d, ok) in results if !ok]
             isempty(failed) || @warn "some runs failed" failed
         end

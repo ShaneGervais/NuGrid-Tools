@@ -7,6 +7,11 @@ import CairoMakie as CM
 const DATA = joinpath(@__DIR__, "data")
 const NUPPN = joinpath(DATA, "nuppn_data")
 
+# pack_run.jl is a tool (it deletes files), not package code; included at top
+# level so its functions exist before the testsets that call them are compiled
+include(joinpath(@__DIR__, "..", "tools", "pack_run.jl"))
+include(joinpath(@__DIR__, "..", "tools", "run_parallel.jl"))
+
 @testset "NuGridJl" begin
 
 @testset "elements" begin
@@ -67,6 +72,17 @@ end
     @test Set(["index", "z_start", "a_start", "n_start", "z_end", "a_end", "n_end",
                "reactant", "product", "flux", "energy", "timescale"]) ⊆ Set(names(fx))
     @test all(fx.flux .>= 0)
+end
+
+@testset "io_ppn: Fortran reals" begin
+    @test NuGridJl.tryparse_fortran("1.00000E-99") == 1.0e-99
+    @test NuGridJl.tryparse_fortran("1.00D-03") == 1.0e-3
+    # ES12.5 drops the E once |exponent| > 99
+    @test NuGridJl.tryparse_fortran("1.87547-100") == 1.87547e-100
+    @test NuGridJl.tryparse_fortran("-9.30942-101") == -9.30942e-101
+    @test NuGridJl.tryparse_fortran("7.2+100") == 7.2e100
+    @test NuGridJl.tryparse_fortran("OOOOO") === nothing
+    @test_throws ArgumentError NuGridJl.parse_fortran("abc")
 end
 
 @testset "io_ppn: xtime" begin
@@ -447,6 +463,81 @@ end
 
     loops_all = self_loop_reactions(net; active_only = false)
     @test length(loops_all) >= length(loops)
+end
+
+@testset "pack_run: flux.h5 + x-time fallback" begin
+    orig = PPNRun(NUPPN)
+    packed = joinpath(mktempdir(), "run")
+    cp(NUPPN, packed)
+    listing = readdir(packed)
+
+    dry = pack_run!(packed; dry_run = true)
+    @test dry.status === :would_pack
+    @test readdir(packed) == listing  # a dry run changes nothing
+
+    r = pack_run!(packed)
+    @test r.status === :packed
+    @test 0 < r.bytes_after < r.bytes_before
+    @test isfile(joinpath(packed, FLUX_H5_NAME))
+    @test !any(f -> occursin(r"^flux_\d+\.DAT$", f), readdir(packed))
+    @test filter(f -> occursin(r"^iso_massf\d+\.DAT$", f), readdir(packed)) ==
+          ["iso_massf00000.DAT", "iso_massf00804.DAT"]
+    @test isfile(joinpath(packed, "iso_massfdecay.DAT"))
+    @test isfile(joinpath(packed, "x-time.dat"))
+
+    # a packed run reads back identically to the original, cycle by cycle
+    run = PPNRun(packed)
+    @test run.cycles == orig.cycles
+    for c in orig.cycles
+        a, b = abundances(orig, c), abundances(run, c)
+        @test Dict(zip(a.iso, a.X)) == Dict(zip(b.iso, b.X))
+        @test has_fluxes(run, c) == has_fluxes(orig, c)
+        has_fluxes(orig, c) && @test isequal(fluxes(run, c), fluxes(orig, c))
+    end
+    @test !has_fluxes(run, 0)
+    @test_throws ArgumentError fluxes(run, 0)
+    @test abundances(run, :decay).X == abundances(orig, :decay).X
+    @test isequal(flux_reaction_list(run, run.cycles), flux_reaction_list(orig, orig.cycles))
+    @test flux_chart(run, :final) isa CM.Figure
+
+    @test pack_run!(packed).status === :already_packed
+end
+
+@testset "run_parallel: pack knob" begin
+    # `true`/`false` stand in for ppn.exe on copies of an already-finished run
+    root = mktempdir()
+    dirs = [joinpath(root, name) for name in ("packed", "unpacked", "failed")]
+    foreach(d -> cp(NUPPN, d), dirs)
+    has_flux_dat(d) = any(f -> occursin(r"^flux_\d+\.DAT$", f), readdir(d))
+
+    @test run_parallel(dirs[1:1]; exe = "true", pack = true, verbose = false) == [(dirs[1], true)]
+    @test run_parallel(dirs[2:2]; exe = "true", verbose = false) == [(dirs[2], true)]
+    @test run_parallel(dirs[3:3]; exe = "false", pack = true, verbose = false) == [(dirs[3], false)]
+
+    @test isfile(joinpath(dirs[1], FLUX_H5_NAME)) && !has_flux_dat(dirs[1])
+    @test PPNRun(dirs[1]).cycles == PPNRun(NUPPN).cycles
+    for d in dirs[2:3]  # pack off, or the run failed: output left alone
+        @test !isfile(joinpath(d, FLUX_H5_NAME)) && has_flux_dat(d)
+    end
+end
+
+@testset "pack_run: refuses unfinished or inconsistent runs" begin
+    # x-time.dat stops before the last iso_massf: looks like a run still going
+    partial = joinpath(mktempdir(), "run")
+    cp(NUPPN, partial)
+    xt = readlines(joinpath(partial, "x-time.dat"))
+    write(joinpath(partial, "x-time.dat"), join(xt[1:end-1], "\n") * "\n")
+    @test pack_run!(partial).status === :skipped
+    @test isfile(joinpath(partial, "flux_00020.DAT"))
+
+    # an iso_massf that doesn't match x-time.dat: nothing may be deleted
+    bad = joinpath(mktempdir(), "run")
+    cp(NUPPN, bad)
+    iso = joinpath(bad, "iso_massf00400.DAT")
+    write(iso, replace(read(iso, String), r"(\s)1\.00000E-99" => s"\g<1>2.00000E-99"; count = 1))
+    before = readdir(bad)
+    @test pack_run!(bad).status === :failed
+    @test readdir(bad) == before
 end
 
 end # testset "NuGridJl"

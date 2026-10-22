@@ -79,8 +79,15 @@ reaction plan before committing real compute to it.
 ## `run_parallel.jl`
 
 Shared helper: run a command in N directories concurrently, up to a job
-limit, logging each to `<dir>/run.log`. `include`d by `build_sweep.jl` and
-`build_decay_sweep.jl`.
+limit, logging each to `<dir>/run.log`. `include`d by every `build_*.jl`
+script. With `pack = true` it packs each run with `pack_run!` as soon as that
+run finishes; every builder exposes this as `--pack` (CLI) / `pack = true`
+(Julia), e.g.
+
+```sh
+julia --project=. tools/build_sigma_sweep.jl ppn sweep_opt1_starlib \
+    --reactions-file sweep_lists/opt1_starlib.txt --options 1 --jobs 4 --pack
+```
 
 ## `build_decay_sweep.jl`
 
@@ -146,6 +153,37 @@ instantly and unsymbolized; this is the proven-working pattern from
 `NovaSensitivityStudy/single-zone/tools/decay_ppn_sweep.jl`/
 `decay_time_scan.jl`). `dry_run = true` builds the directories without
 launching `ppn.exe`.
+
+## `pack_run.jl`
+
+Shrinks finished runs on disk (a nova run: ~85 MB → ~19 MB) without losing
+anything `NuGridJl` reads, either while a sweep runs (`--pack` on any
+`build_*.jl`, see `run_parallel.jl`) or afterwards with this script. ppn's single-zone frame has no HDF5 output (only
+the multi-zone `mppnp` frame does, via NuGrid's SE library, and it never
+stores fluxes), so this packs a run after it finishes:
+
+- `flux_NNNNN.DAT` → one compressed `flux.h5` (layout documented in
+  `src/io_flux_h5.jl`);
+- `iso_massfNNNNN.DAT` → only the first and last kept, since `x-time.dat`
+  already holds every species at every cycle;
+- `x-time.dat`, `iso_massfdecay.DAT` and the inputs are left alone.
+
+Nothing is deleted until `flux.h5` has been read back and matches every flux
+file value for value, and every iso_massf being removed matches its
+`x-time.dat` row. A run that fails a check is left untouched. Runs that look
+unfinished (`x-time.dat` missing, or ending before the last iso_massf) are
+skipped, so it's safe to point at a sweep that's still running.
+
+```sh
+julia --project=. tools/pack_run.jl ../../sweep_opt2_starlib --dry-run   # report only
+julia -t 8 --project=. tools/pack_run.jl ../../sweep_opt2_starlib       # pack, 8 threads
+```
+
+`PPNRun` reads a packed run exactly like an unpacked one: `run.cycles` still
+lists every printed cycle, `fluxes` reads from `flux.h5` and `abundances`
+from `x-time.dat`, so notebooks need no changes. The first/last iso_massf
+are kept so `build_decay_sweep.jl` still finds its runs and their final
+abundances.
 
 ## Monte Carlo ensemble building
 

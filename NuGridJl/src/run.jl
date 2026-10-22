@@ -11,6 +11,11 @@ A handle to a single-zone `nuppn` run.  `dir` may be the run folder itself or a
 parent that contains a `ppn/` subfolder; whichever holds the `iso_massf*.DAT`
 files is used.  Reads are lazy and cached.
 
+Works the same on a run packed by `tools/pack_run.jl` (only the first and last
+`iso_massf` kept, fluxes in `flux.h5`): `cycles` still lists every printed
+cycle, abundances for a cycle without its `iso_massf` file come from
+`x-time.dat`, and fluxes come from `flux.h5`.
+
 Accessors: [`abundances`](@ref)`(run, cycle | :initial | :final | :decay)`,
 [`fluxes`](@ref)`(run, cycle)`, [`xtime`](@ref)`(run)`, [`network`](@ref)`(run)`,
 [`inputs`](@ref)`(run)`.
@@ -40,6 +45,9 @@ function _discover_cycles(dir)
         m = match(_ISO_RE, f)
         m === nothing || push!(cycles, parse(Int, m.captures[1]))
     end
+    # a packed run keeps only its first/last iso_massf; flux.h5 remembers the rest
+    h5 = joinpath(dir, FLUX_H5_NAME)
+    isfile(h5) && union!(cycles, flux_h5_cycles(h5))
     return sort!(cycles)
 end
 
@@ -69,14 +77,17 @@ end
     abundances(run, cycle) -> Abundances
 
 `cycle` is a cycle number, `:initial`/`:final` for the first/last available
-cycle, or `:decay` to read `iso_massfdecay.DAT` from the run directory.
+cycle, or `:decay` to read `iso_massfdecay.DAT` from the run directory.  A cycle
+with no `iso_massfNNNNN.DAT` (e.g. in a packed run) is read from `x-time.dat`.
 """
 function abundances(run::PPNRun, cycle::Integer)
     get!(run._abund, Int(cycle)) do
         path = _cycle_path(run, cycle)
-        isfile(path) || throw(ArgumentError(
-            "cycle $cycle not found ($path); available: $(run.cycles)"))
-        read_abundances(path)
+        isfile(path) && return read_abundances(path)
+        isfile(joinpath(run.dir, "x-time.dat")) && cycle in xtime(run).cycle &&
+            return Abundances(xtime(run), cycle)
+        throw(ArgumentError(
+            "cycle $cycle not found ($path, nor in x-time.dat); available: $(run.cycles)"))
     end
 end
 
@@ -94,17 +105,32 @@ end
 """
     fluxes(run, cycle) -> DataFrame
 
-Reaction fluxes for `cycle` (a number or `:final`/`:initial`).
+Reaction fluxes for `cycle` (a number or `:final`/`:initial`), from
+`flux_NNNNN.DAT` or, in a packed run, from `flux.h5`.
 """
 function fluxes(run::PPNRun, cycle::Integer)
     get!(run._flux, Int(cycle)) do
         path = _flux_path(run, cycle)
-        isfile(path) || throw(ArgumentError(
-            "flux file for cycle $cycle not found ($path)"))
-        read_fluxes(path)
+        isfile(path) && return read_fluxes(path)
+        has_fluxes(run, cycle) || throw(ArgumentError(
+            "flux file for cycle $cycle not found ($path, nor in $FLUX_H5_NAME)"))
+        read_fluxes_h5(joinpath(run.dir, FLUX_H5_NAME), cycle)
     end
 end
 fluxes(run::PPNRun, cycle::Symbol) = fluxes(run, _resolve_cycle(run, cycle))
+
+"""
+    has_fluxes(run, cycle) -> Bool
+
+Whether `cycle` has fluxes on disk, as a `flux_NNNNN.DAT` or inside `flux.h5`
+(cycle 0 never does: dY/dt isn't written before the first integration step).
+"""
+function has_fluxes(run::PPNRun, cycle::Integer)
+    isfile(_flux_path(run, cycle)) && return true
+    h5 = joinpath(run.dir, FLUX_H5_NAME)
+    isfile(h5) || return false
+    return cycle in get!(() -> flux_h5_cycles(h5), run._cache, :flux_h5_cycles)
+end
 
 "The `x-time.dat` time series for the run (cached)."
 function xtime(run::PPNRun)

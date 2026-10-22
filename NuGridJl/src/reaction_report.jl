@@ -65,7 +65,7 @@ rate libraries make *possible*; this is the much shorter list of what
 actually mattered somewhere along this particular trajectory, the list an
 astrophysicist would actually want in a hydro sim's reaction network.
 
-Cycles with no `flux_NNNNN.DAT` (commonly the very first cycle — dY/dt isn't
+Cycles with no fluxes on disk (commonly the very first cycle — dY/dt isn't
 meaningful before any integration step has happened) are skipped rather than
 throwing, so `run.cycles` itself is always a safe choice for `cycles`.
 
@@ -88,7 +88,7 @@ function flux_reaction_list(run::PPNRun, cycles; threshold::Real = 1e-60,
 
     peak = Dict{Int,NamedTuple{(:flux, :cycle),Tuple{Float64,Int}}}()
     for cyc in cycles
-        isfile(_flux_path(run, cyc)) || continue
+        has_fluxes(run, cyc) || continue
         fx = fluxes(run, cyc)
         for row in eachrow(fx)
             row.flux >= threshold || continue

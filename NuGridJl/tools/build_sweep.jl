@@ -27,7 +27,7 @@
 # Usage:
 #   julia --project=<path to NuGridJl> tools/build_sweep.jl \
 #       <template_dir> <reaction_plan.json> <out_dir> \
-#       [--jobs N] [--dry-run] [--priorities SRC,...] [--preset NAME]
+#       [--jobs N] [--dry-run] [--pack] [--priorities SRC,...] [--preset NAME]
 
 function usage()
     println("""
@@ -54,6 +54,8 @@ Options:
                            against the network without launching ppn.exe --
                            a cheap way to check a reaction plan before
                            committing real compute to it
+  --pack                  Pack each finished run (flux_*.DAT -> flux.h5, keep only
+                          first/last iso_massf; see pack_run.jl)
   --priorities SRC,...    Flat rate-source priority list, highest first
   --preset NAME            Named, reaction-aware source-priority ladder from
                            SOURCE_PRESETS (currently: "iliadis2002") --
@@ -312,7 +314,7 @@ end
 # building run directories
 # ---------------------------------------------------------------------------
 
-const _STALE_OUTPUT_RE = r"^(iso_massf.*\.DAT|flux_.*\.DAT|x-time\.dat|OUT|fort\.6)$"i
+const _STALE_OUTPUT_RE = r"^(iso_massf.*\.DAT|flux_.*\.DAT|flux\.h5.*|x-time\.dat|OUT|fort\.6)$"i
 
 """
     copy_template!(template_dir, dest_dir)
@@ -363,7 +365,7 @@ end
 
 """
     build_sweep(template_dir, reaction_plan_path, out_dir;
-                jobs = 4, dry_run = false, prefer_sources = String[],
+                jobs = 4, dry_run = false, pack = false, prefer_sources = String[],
                 preset = nothing) -> PPNSweep
 
 Build a factored-rate sweep at `out_dir`: copy `template_dir` to
@@ -384,14 +386,14 @@ every entry — `preset` (a key into [`SOURCE_PRESETS`](@ref), e.g.
 of) a flat `prefer_sources` list.
 """
 function build_sweep(template_dir::AbstractString, reaction_plan_path::AbstractString,
-                      out_dir::AbstractString; jobs::Integer = 4, dry_run::Bool = false,
+                      out_dir::AbstractString; jobs::Integer = 4, dry_run::Bool = false, pack::Bool = false,
                       prefer_sources::Vector{String} = String[],
                       preset::Union{Nothing,AbstractString} = nothing)
     plan = read_reaction_plan(reaction_plan_path)
     baseline_dir = joinpath(out_dir, "baseline")
 
     copy_template!(template_dir, baseline_dir)
-    dry_run || only(run_parallel([baseline_dir]; jobs = 1))[2] ||
+    dry_run || only(run_parallel([baseline_dir]; jobs = 1, pack))[2] ||
         error("baseline run failed in $baseline_dir; see $(joinpath(baseline_dir, "run.log"))")
 
     net = network(PPNRun(baseline_dir))
@@ -427,7 +429,7 @@ function build_sweep(template_dir::AbstractString, reaction_plan_path::AbstractS
     end
 
     if !dry_run
-        results = run_parallel(run_dirs; jobs)
+        results = run_parallel(run_dirs; jobs, pack)
         failed = [dir for (dir, ok) in results if !ok]
         isempty(failed) || @warn "some factored runs failed" failed
     end
@@ -436,7 +438,7 @@ function build_sweep(template_dir::AbstractString, reaction_plan_path::AbstractS
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    let jobs = 4, dry_run = false, prefer_sources = String[], preset = nothing, positional = String[], i = 1
+    let jobs = 4, dry_run = false, pack = false, prefer_sources = String[], preset = nothing, positional = String[], i = 1
         if isempty(ARGS) || ARGS[1] in ("-h", "--help")
             usage(); exit(0)
         end
@@ -449,6 +451,8 @@ if abspath(PROGRAM_FILE) == @__FILE__
                 jobs = parse(Int, ARGS[i + 1]); i += 2
             elseif a == "--dry-run"
                 dry_run = true; i += 1
+            elseif a == "--pack"
+                pack = true; i += 1
             elseif a == "--priorities"
                 i == length(ARGS) && error("--priorities requires a value")
                 prefer_sources = String.(split(ARGS[i + 1], ',')); i += 2
@@ -466,7 +470,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
             println(stderr, "Expected 3 positional arguments, got $(length(positional)).\n")
             usage(); exit(1)
         end
-        sweep = build_sweep(positional...; jobs, dry_run, prefer_sources, preset)
+        sweep = build_sweep(positional...; jobs, dry_run, pack, prefer_sources, preset)
         println(sweep)
     end
 end
