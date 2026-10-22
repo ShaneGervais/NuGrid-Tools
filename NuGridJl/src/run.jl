@@ -9,7 +9,7 @@
 
 A handle to a single-zone `nuppn` run.  `dir` may be the run folder itself or a
 parent that contains a `ppn/` subfolder; whichever holds the `iso_massf*.DAT`
-files is used.  Reads are lazy and cached.
+files (or, for a decay-mode run, just `iso_massfdecay.DAT`) is used.  Reads are lazy and cached.
 
 Works the same on a run packed by `tools/pack_run.jl` (only the first and last
 `iso_massf` kept, fluxes in `flux.h5`): `cycles` still lists every printed
@@ -30,11 +30,13 @@ end
 
 const _ISO_RE = r"^iso_massf(\d+)\.DAT$"i
 
+# a decay-mode run writes only iso_massfdecay.DAT, no numbered cycles
+_has_output(d) = isdir(d) && any(f -> occursin(_ISO_RE, f) || f == "iso_massfdecay.DAT", readdir(d))
+
 function _resolve_dir(dir)
-    has_cycles(d) = isdir(d) && any(occursin(_ISO_RE, f) for f in readdir(d))
-    has_cycles(dir) && return dir
+    _has_output(dir) && return dir
     sub = joinpath(dir, "ppn")
-    has_cycles(sub) && return sub
+    _has_output(sub) && return sub
     return dir
 end
 

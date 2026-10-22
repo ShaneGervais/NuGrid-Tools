@@ -535,6 +535,16 @@ end
     @test nl.solver[:integration_method] == 1
 end
 
+@testset "PPNRun: decay-only run found from its parent" begin
+    parent = mktempdir()
+    mkpath(joinpath(parent, "ppn"))
+    cp(joinpath(NUPPN, "iso_massfdecay.DAT"), joinpath(parent, "ppn", "iso_massfdecay.DAT"))
+    run = PPNRun(parent)
+    @test run.dir == joinpath(parent, "ppn")
+    @test isempty(run.cycles)
+    @test abundances(run, :decay).X == abundances(PPNRun(NUPPN), :decay).X
+end
+
 @testset "pack_run: refuses unfinished or inconsistent runs" begin
     # x-time.dat stops before the last iso_massf: looks like a run still going
     partial = joinpath(mktempdir(), "run")

@@ -45,17 +45,28 @@ end
 # ---------------------------------------------------------------- tables
 
 """
-    sweep_tables(variants) -> (ratio_table, residual_table)
+    sweep_tables(variants; tolerance = 1e-10, which = :final) -> (ratio_table, residual_table)
 
-Both are long tables, one row per (reaction, variant, isotope), final abundances:
+Both are long tables, one row per (reaction, variant, isotope), comparing the
+abundances `which` selects -- `:final` (last trajectory cycle) or `:decay`
+(`iso_massfdecay.DAT`, for variants built on a `build_decay_sweep.jl` tree such
+as `decay_24h/`):
   ratio_table    : isotopes with X_var/X_base > 1.1 or < 1/1.1
   residual_table : isotopes with |X_var - X_base|/X_base > 0.1
+
+`tolerance` is passed to `changed_isotopes` -- it drops an isotope if *either* abundance is
+below it, no matter how big the ratio. Kept at `changed_isotopes`'s own default (1e-10): a
+lower tolerance (e.g. 1e-20, tried earlier) does surface real swings in trace isotopes below
+1e-10 (e.g. 19F_pa_16O on F-19 in the opt2 baseline, X_base = 3.34e-11, a real ~1500x swing
+at -2sigma) -- but it also pulls in isotopes near float noise (X ~ 1e-19) with no
+astrophysical significance, inflating n_isotopes/the ranking. 1e-10 is the conservative
+choice until that's filtered separately by an abundance-relevance floor.
 """
-function sweep_tables(variants)
+function sweep_tables(variants; tolerance::Real = 1e-10, which::Symbol = :final)
     rows = NamedTuple[]
     for v in variants
-        ab_b, ab_v = abundances(v.base, :final), abundances(v.run, :final)
-        ch = changed_isotopes(ab_v, ab_b; threshold = ILIADIS_THRESHOLD)   # X1 = variant, X2 = baseline
+        ab_b, ab_v = abundances(v.base, which), abundances(v.run, which)
+        ch = changed_isotopes(ab_v, ab_b; threshold = ILIADIS_THRESHOLD, tolerance)   # X1 = variant, X2 = baseline
         for r in eachrow(ch)
             (isfinite(r.ratio) && r.X2 > 0) || continue
             push!(rows, (reaction = v.reaction, source = v.source, group = v.group, variant = v.label, value = v.value, isotope = r.isotope,
@@ -108,13 +119,73 @@ function ranking_grid(tbl, variants)
     return grid
 end
 
-function ranking_barplot(ranked; title = "sensitivity ranking")
+"Isotopes crossing the ratio bar for reaction `name` in `tbl`, ranked by their own max |log10 ratio| (descending)."
+function isotopes_for_reaction(tbl, name)
+    sub = filter(:reaction => ==(name), tbl)
+    isempty(sub) && return String[]
+    g = combine(groupby(sub, :isotope), :log_ratio => (x -> maximum(abs.(x))) => :max_abs_log_ratio)
+    sort!(g, :max_abs_log_ratio; rev = true)
+    return g.isotope
+end
+
+"Label text for one bar: up to `max_shown` isotopes (ranked by log ratio), then \"+N more\"."
+function isotope_label(tbl, name; max_shown::Integer = 5)
+    isos = isotopes_for_reaction(tbl, name)
+    isempty(isos) && return ""
+    shown = isos[1:min(max_shown, length(isos))]
+    extra = length(isos) - length(shown)
+    return extra > 0 ? string(join(shown, ", "), ", +", extra, " more") : join(shown, ", ")
+end
+
+"Category label for a reaction's rate source, for `ranking_barplot`'s coloring."
+reaction_category(source) = source == "STL02" ? "STARLIB opt2 (STL02)" :
+                             source == "STL01" ? "STARLIB opt1 (STL01)" : "non-STARLIB"
+
+const _CATEGORY_COLOR = Dict("STARLIB opt1 (STL01)" => :green, "STARLIB opt2 (STL02)" => :blue,
+                              "non-STARLIB" => :red)
+const _CATEGORY_ORDER = ("non-STARLIB", "STARLIB opt1 (STL01)", "STARLIB opt2 (STL02)")
+
+"""
+    ranking_barplot(ranked, tbl; title = "sensitivity ranking", max_isotopes_shown = 5,
+                     min_abs_log_ratio = 1.0, show_legend = false)
+
+Horizontal bar chart of each reaction's `max_abs_log_ratio` (from [`rank_reactions`](@ref)),
+restricted to reactions crossing both the 10% bar (`n_isotopes > 0`) and `min_abs_log_ratio`
+(default 1.0, i.e. at least a factor of 10), with the isotopes that crossed the bar (from
+`tbl`, e.g. `ratio_tbl` from [`sweep_tables`](@ref)) labeled at the end of each bar,
+most-affected isotope first.
+
+Bars are colored by rate-source category -- green for STARLIB option 1 (`STL01`), blue for
+STARLIB option 2 (`STL02`), red for everything else -- so a *combined* notebook (STARLIB and
+non-STARLIB reactions on the same chart) reads at a glance. `show_legend` defaults to `false`
+and is meant to be turned on only in those combined notebooks: a single-category notebook
+(`sweep_opt1_starlib`, `sweep_opt2_nonstarlib`, ...) has every bar the same color, so a legend
+there would say nothing.
+"""
+function ranking_barplot(ranked, tbl; title = "sensitivity ranking", max_isotopes_shown::Integer = 5,
+                          min_abs_log_ratio::Real = 1.0, show_legend::Bool = false)
     shown = filter(:n_isotopes => >(0), ranked)
+    shown = filter(:max_abs_log_ratio => >(min_abs_log_ratio), shown)
+    labels = [isotope_label(tbl, n; max_shown = max_isotopes_shown) for n in shown.reaction]
+    categories = reaction_category.(shown.source)
+    colors = [_CATEGORY_COLOR[c] for c in categories]
+    xmax = isempty(shown) ? 1.0 : maximum(shown.max_abs_log_ratio)
     with_nugrid_theme() do
-        fig = CM.Figure(size = (900, max(400, 24 * nrow(shown) + 120)))
+        fig = CM.Figure(size = (1100, max(400, 24 * nrow(shown) + 120)))
         ax = CM.Axis(fig[1, 1]; xlabel = "max |log10(X_var / X_base)|  (any isotope, any variant)", ylabel = "reaction",
                      title = title, yticks = (1:nrow(shown), shown.reaction), yreversed = true)
-        CM.barplot!(ax, 1:nrow(shown), shown.max_abs_log_ratio; direction = :x, color = NUGRID_PALETTE[1])
+
+        CM.barplot!(ax, 1:nrow(shown), shown.max_abs_log_ratio; direction = :x, color = colors)
+        for (i, lab) in enumerate(labels)
+            isempty(lab) && continue
+            CM.text!(ax, shown.max_abs_log_ratio[i] + 0.02 * xmax, i; text = lab, align = (:left, :center), fontsize = 11)
+        end
+        CM.xlims!(ax, 0, xmax * 1.9)
+        if show_legend
+            present = [c for c in _CATEGORY_ORDER if c in categories]
+            elems = [CM.PolyElement(color = _CATEGORY_COLOR[c]) for c in present]
+            CM.axislegend(ax, elems, present; position = :rb)
+        end
         fig
     end
 end
