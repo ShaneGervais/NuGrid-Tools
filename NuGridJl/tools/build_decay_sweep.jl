@@ -164,10 +164,20 @@ place for decay mode: `iabuini = 11` reading `post_abundance.DAT`
 `decay_time`, `detailed_balance = .false.` (physics_knobs.F90 forces this
 whenever `decay` is set anyway, printing a warning if it wasn't already
 false -- setting it here just avoids that warning).
+
+Also sets `integration_method = 1` (Bader-Deuflhard) in `ppn_solver.input`.
+solver.F90 first tries all of `decay_time` as one step, and the default
+backward Euler accepts any step whose Newton iteration converges -- which a
+linear decay network always does -- with no truncation-error check. So with
+backward Euler a 24 h decay is a single implicit step, X -> X/(1 + lambda t)
+instead of X exp(-lambda t): ~1% of N-13 survives instead of none.
+Bader-Deuflhard controls its own error and sub-steps (F-18 after 24 h within
+~2% of the analytic value).
 """
 function patch_decay_inputs!(decay_run::AbstractString, decay_time::Real)
     frame = joinpath(decay_run, "ppn_frame.input")
     physics = joinpath(decay_run, "ppn_physics.input")
+    solver = joinpath(decay_run, "ppn_solver.input")
     write(frame, update_namelist(read(frame, String), [
         "nsource" => "0",
         "iabuini" => "11",
@@ -179,6 +189,9 @@ function patch_decay_inputs!(decay_run::AbstractString, decay_time::Real)
         "decay" => ".true.",
         "decay_time" => fortran_double(decay_time),
         "detailed_balance" => ".false.",
+    ]))
+    write(solver, update_namelist(read(solver, String), [
+        "integration_method" => "1",
     ]))
 end
 

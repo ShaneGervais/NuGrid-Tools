@@ -11,6 +11,7 @@ const NUPPN = joinpath(DATA, "nuppn_data")
 # level so its functions exist before the testsets that call them are compiled
 include(joinpath(@__DIR__, "..", "tools", "pack_run.jl"))
 include(joinpath(@__DIR__, "..", "tools", "run_parallel.jl"))
+include(joinpath(@__DIR__, "..", "tools", "build_decay_sweep.jl"))
 
 @testset "NuGridJl" begin
 
@@ -519,6 +520,19 @@ end
     for d in dirs[2:3]  # pack off, or the run failed: output left alone
         @test !isfile(joinpath(d, FLUX_H5_NAME)) && has_flux_dat(d)
     end
+end
+
+@testset "build_decay_sweep: decay-mode inputs" begin
+    dir = mktempdir()
+    foreach(f -> cp(joinpath(NUPPN, f), joinpath(dir, f)),
+            ("ppn_frame.input", "ppn_physics.input", "ppn_solver.input"))
+    patch_decay_inputs!(dir, 86400)
+    nl = inputs(PPNRun(dir))
+    @test nl.physics[:decay] == true
+    @test nl.physics[:decay_time] == 86400.0
+    @test nl.frame[:ini_filename] == "post_abundance.DAT"
+    # backward Euler would take the whole decay_time as one implicit step
+    @test nl.solver[:integration_method] == 1
 end
 
 @testset "pack_run: refuses unfinished or inconsistent runs" begin
