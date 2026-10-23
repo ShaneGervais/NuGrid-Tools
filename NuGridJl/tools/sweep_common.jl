@@ -190,6 +190,103 @@ function ranking_barplot(ranked, tbl; title = "sensitivity ranking", max_isotope
     end
 end
 
+# ---------------------------------------------------------------- Iliadis-style table
+
+const _ILIADIS_VALUE_HEADING = Dict(
+    :residual  => ("(X_σ − X_base)/X_base", "(X_f − X_base)/X_base"),
+    :log_ratio => ("log10(X_σ/X_base)", "log10(X_f/X_base)"))
+
+"`(A, Z, isomer)` of a reaction's target (`\"7Be_ag_11C\"` -> 7Be), for ordering reactions."
+_target_key(reaction) = (iso = Isotope(first(split(reaction, '_'))); (iso.A, iso.Z, iso.isomer, reaction))
+_isotope_key(name) = (iso = Isotope(string(name)); (iso.A, iso.Z, iso.isomer))
+
+_fmt_factor(x) = (y = round(x; sigdigits = 6); isinteger(y) ? string(Int(y)) : string(y))
+
+"Column label for a variant: the sigma label for STARLIB, the actual factor (`×0.01`) for a flat ×F sweep."
+function _iliadis_column(group, label, value)
+    m = match(r"^flat ×([\d.]+)$", group)
+    m === nothing && return label
+    return "×" * _fmt_factor(parse(Float64, m.captures[1])^value)
+end
+
+"""
+    iliadis_table(tbl; value = :residual) -> Vector{Pair{String,DataFrame}}
+
+Iliadis et al. (2002, Table 8)-style tables from a long table out of
+[`sweep_tables`](@ref) (`resid_tbl` for `value = :residual`, `ratio_tbl` for
+`value = :log_ratio`): one block per uncertainty kind, `"STARLIB" => df` then
+`"non-STARLIB" => df`. Each block has one row per (reaction, affected isotope),
+reactions ordered by their target's A and each reaction's isotopes by A, and one
+column per variant (`-2σ … +2σ` for STARLIB, the factor `×0.01 … ×100` for a flat
+sweep). A cell is `value` if that variant crossed the bar `tbl` was cut on, else 0.
+"""
+function iliadis_table(tbl; value::Symbol = :residual)
+    blocks = Pair{String,DataFrame}[]
+    for (name, in_block) in (("STARLIB", ==("STARLIB")), ("non-STARLIB", !=("STARLIB")))
+        sub = filter(:group => in_block, tbl)
+        isempty(sub) && continue
+        sub.column = _iliadis_column.(sub.group, sub.variant, sub.value)
+        columns = unique(sort(select(sub, :value, :column), :value).column)
+        df = DataFrame(source = String[], reaction = String[], isotope = String[])
+        foreach(c -> df[!, c] = Float64[], columns)
+        for reaction in sort(unique(sub.reaction); by = _target_key)
+            rsub = filter(:reaction => ==(reaction), sub)
+            for iso in sort(unique(rsub.isotope); by = _isotope_key)
+                row = Dict{String,Any}(c => 0.0 for c in columns)
+                for r in eachrow(filter(:isotope => ==(iso), rsub))
+                    row[r.column] = r[value]
+                end
+                push!(df, merge(row, Dict("source" => rsub.source[1], "reaction" => reaction, "isotope" => string(iso))))
+            end
+        end
+        push!(blocks, name => df)
+    end
+    return blocks
+end
+
+_csv_cell(x::AbstractString) = occursin(r"[,\"\n]", x) ? "\"" * replace(x, "\"" => "\"\"") * "\"" : x
+_csv_cell(x) = string(x)
+
+"""
+    write_iliadis_table(path, blocks; title, value = :residual) -> Vector{String}
+
+Write [`iliadis_table`](@ref) blocks in the `ili02-style-table-*.ods` layout: a title
+row, then per block a heading row, the column header and its rows (a reaction's name
+only on its first row, `...` after). `path` is the file name without extension;
+writes `path.csv` and, if LibreOffice (`soffice`) is installed, `path.ods`.
+Returns the files written.
+"""
+function write_iliadis_table(path::AbstractString, blocks; title::AbstractString, value::Symbol = :residual)
+    sl_quantity, fl_quantity = _ILIADIS_VALUE_HEADING[value]
+    heading = Dict(
+        "STARLIB" => "STARLIB $sl_quantity: σ = factor uncertainty (f.u.) [factored_rate = rate · f.u.^σ, σ = -2, -1, 1, 2]",
+        "non-STARLIB" => "non-STARLIB $fl_quantity: f = rate factor [factored_rate = rate · f]")
+    width = maximum(ncol(df) for (_, df) in blocks; init = 1)
+    pad(cells) = join(_csv_cell.(vcat(cells, fill("", width - length(cells)))), ",")
+    csv = path * ".csv"
+    open(csv, "w") do io
+        println(io, pad([title]))
+        for (name, df) in blocks
+            println(io, pad([""]))
+            println(io, pad([heading[name]]))
+            println(io, pad(names(df)))
+            previous = ""
+            for r in eachrow(df)
+                reaction = r.reaction == previous ? "..." : r.reaction
+                previous = r.reaction
+                println(io, pad(Any[r.source, reaction, r.isotope, collect(r)[4:end]...]))
+            end
+        end
+    end
+    written = [csv]
+    soffice = Sys.which("soffice")
+    if soffice !== nothing
+        cmd = `$soffice --headless --infilter=CSV:44,34,76 --convert-to ods --outdir $(dirname(abspath(csv))) $csv`
+        success(pipeline(cmd; stdout = devnull, stderr = devnull)) && push!(written, path * ".ods")
+    end
+    return written
+end
+
 # ---------------------------------------------------------------- drill-down
 
 hottest_cycle(run) = run.cycles[argmax([abundances(run, c).t9 for c in run.cycles])]
