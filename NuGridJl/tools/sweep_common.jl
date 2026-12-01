@@ -9,11 +9,13 @@ const RESIDUAL_THRESHOLD = 0.1           # |X_var - X_base| / X_base > 10 %
 
 # ---------------------------------------------------------------- reaction lists
 
-"Kept (non-excluded) reactions of `sweep_lists/opt<N>_reactions.csv`, as name => (index, source, starlib)."
+"""Kept (non-excluded) reactions of `sweep_lists/opt<N>_reactions.csv`, as name => (index, source, starlib, fu).
+`fu` is the flat sweep's per-reaction factor uncertainty (`flat_fu` column), `missing` if the csv has none."""
 function kept_reactions(case_dir, opt)
     df = CSV.read(joinpath(case_dir, "sweep_lists", "opt$(opt)_reactions.csv"), DataFrame)
     df = filter(r -> ismissing(r.excluded) || isempty(r.excluded), df)
-    return Dict(String(r.name) => (index = r.index, source = String(r.source), starlib = r.starlib) for r in eachrow(df))
+    fu(r) = hasproperty(r, :flat_fu) ? r.flat_fu : missing
+    return Dict(String(r.name) => (index = r.index, source = String(r.source), starlib = r.starlib, fu = fu(r)) for r in eachrow(df))
 end
 
 # ---------------------------------------------------------------- variants
@@ -24,7 +26,7 @@ struct Variant
     value::Float64       # sigma, or the factor itself
     run::PPNRun
     base::PPNRun
-    group::String        # "STARLIB" / "flat ×10" / "factor"
+    group::String        # "STARLIB" / "flat ×10" / "flat f.u." / "factor"
     source::String       # networksetup.txt rate-source label of the factored reaction ("" if unknown)
 end
 
@@ -92,17 +94,22 @@ function affected_by_variant(tbl)
     return sort(g, [:reaction, :value])
 end
 
-"Ranking: reactions ordered by their single biggest swing over all their variants."
-function rank_reactions(tbl, all_names; sources = Dict{String,String}())
-    ranked = isempty(tbl) ? DataFrame(reaction = String[], source = String[], n_isotopes = Int[], max_abs_log_ratio = Float64[]) :
+"""Ranking: reactions ordered by their single biggest swing over all their variants.
+`value = :residual` ranks by max |(X_var − X_base)/X_base| instead (use with the residual table)."""
+function rank_reactions(tbl, all_names; sources = Dict{String,String}(), value::Symbol = :log_ratio)
+    ranked = isempty(tbl) ? DataFrame(reaction = String[], source = String[], n_isotopes = Int[], max_abs_log_ratio = Float64[],
+                                      max_abs_residual = Float64[]) :
         combine(groupby(tbl, [:reaction, :source]), :isotope => (x -> length(unique(x))) => :n_isotopes,
-                :log_ratio => (x -> maximum(abs.(x))) => :max_abs_log_ratio)
+                :log_ratio => (x -> maximum(abs.(x))) => :max_abs_log_ratio,
+                :residual => (x -> maximum(abs.(x))) => :max_abs_residual)
     missing_names = setdiff(all_names, ranked.reaction)
     ranked = vcat(ranked, DataFrame(reaction = collect(missing_names), source = [get(sources, n, "") for n in missing_names],
-                                    n_isotopes = 0, max_abs_log_ratio = 0.0))
+                                    n_isotopes = 0, max_abs_log_ratio = 0.0, max_abs_residual = 0.0))
     ranked.max_pct_change = 100 .* (10.0 .^ ranked.max_abs_log_ratio .- 1)
-    return sort(ranked, :max_abs_log_ratio; rev = true)
+    return sort(ranked, _rank_column(value); rev = true)
 end
+
+_rank_column(value) = value === :residual ? :max_abs_residual : :max_abs_log_ratio
 
 "Reaction x variant grid of max |log10(X_var/X_base)| (0 = nothing crossed 10 %)."
 function ranking_grid(tbl, variants)
@@ -120,17 +127,17 @@ function ranking_grid(tbl, variants)
 end
 
 "Isotopes crossing the ratio bar for reaction `name` in `tbl`, ranked by their own max |log10 ratio| (descending)."
-function isotopes_for_reaction(tbl, name)
+function isotopes_for_reaction(tbl, name; value::Symbol = :log_ratio)
     sub = filter(:reaction => ==(name), tbl)
     isempty(sub) && return String[]
-    g = combine(groupby(sub, :isotope), :log_ratio => (x -> maximum(abs.(x))) => :max_abs_log_ratio)
-    sort!(g, :max_abs_log_ratio; rev = true)
+    g = combine(groupby(sub, :isotope), value => (x -> maximum(abs.(x))) => :max_abs)
+    sort!(g, :max_abs; rev = true)
     return g.isotope
 end
 
-"Label text for one bar: up to `max_shown` isotopes (ranked by log ratio), then \"+N more\"."
-function isotope_label(tbl, name; max_shown::Integer = 5)
-    isos = isotopes_for_reaction(tbl, name)
+"Label text for one bar: up to `max_shown` isotopes (ranked by `value`), then \"+N more\"."
+function isotope_label(tbl, name; max_shown::Integer = 5, value::Symbol = :log_ratio)
+    isos = isotopes_for_reaction(tbl, name; value)
     isempty(isos) && return ""
     shown = isos[1:min(max_shown, length(isos))]
     extra = length(isos) - length(shown)
@@ -138,12 +145,12 @@ function isotope_label(tbl, name; max_shown::Integer = 5)
 end
 
 "Category label for a reaction's rate source, for `ranking_barplot`'s coloring."
-reaction_category(source) = source == "STL02" ? "STARLIB opt2 (STL02)" :
-                             source == "STL01" ? "STARLIB opt1 (STL01)" : "non-STARLIB"
+reaction_category(source) = source == "STL02" ? "STARLIB ETR25 (STL02)" :
+                             source == "STL01" ? "STARLIB MC10/13 (STL01)" : "non-STARLIB"
 
-const _CATEGORY_COLOR = Dict("STARLIB opt1 (STL01)" => :green, "STARLIB opt2 (STL02)" => :blue,
+const _CATEGORY_COLOR = Dict("STARLIB MC10/13 (STL01)" => :green, "STARLIB ETR25 (STL02)" => :blue,
                               "non-STARLIB" => :red)
-const _CATEGORY_ORDER = ("non-STARLIB", "STARLIB opt1 (STL01)", "STARLIB opt2 (STL02)")
+const _CATEGORY_ORDER = ("non-STARLIB", "STARLIB MC10/13 (STL01)", "STARLIB ETR25 (STL02)")
 
 """
     ranking_barplot(ranked, tbl; title = "sensitivity ranking", max_isotopes_shown = 5,
@@ -155,36 +162,103 @@ restricted to reactions crossing both the 10% bar (`n_isotopes > 0`) and `min_ab
 `tbl`, e.g. `ratio_tbl` from [`sweep_tables`](@ref)) labeled at the end of each bar,
 most-affected isotope first.
 
-Bars are colored by rate-source category -- green for STARLIB option 1 (`STL01`), blue for
-STARLIB option 2 (`STL02`), red for everything else -- so a *combined* notebook (STARLIB and
+Bars are colored by rate-source category -- green for STARLIB MC10/MC13 rates (`STL01`), blue for
+ETR25 rates (`STL02`), red for everything else -- so a *combined* notebook (STARLIB and
 non-STARLIB reactions on the same chart) reads at a glance. `show_legend` defaults to `false`
 and is meant to be turned on only in those combined notebooks: a single-category notebook
 (`sweep_opt1_starlib`, `sweep_opt2_nonstarlib`, ...) has every bar the same color, so a legend
 there would say nothing.
 """
 function ranking_barplot(ranked, tbl; title = "sensitivity ranking", max_isotopes_shown::Integer = 5,
-                          min_abs_log_ratio::Real = 1.0, show_legend::Bool = false)
+                          min_abs_log_ratio::Real = 1.0, show_legend::Bool = false, value::Symbol = :log_ratio)
+    # value = :residual: bars are max |(X_var − X_base)/X_base| on a log axis (pass the residual table and a
+    # ranking from rank_reactions(...; value = :residual)); min_abs_log_ratio then thresholds that residual.
+    col = _rank_column(value)
+    resid = value === :residual
     shown = filter(:n_isotopes => >(0), ranked)
-    shown = filter(:max_abs_log_ratio => >(min_abs_log_ratio), shown)
-    labels = [isotope_label(tbl, n; max_shown = max_isotopes_shown) for n in shown.reaction]
+    shown = filter(col => >(min_abs_log_ratio), shown)
+    labels = [isotope_label(tbl, n; max_shown = max_isotopes_shown, value) for n in shown.reaction]
     categories = reaction_category.(shown.source)
     colors = [_CATEGORY_COLOR[c] for c in categories]
-    xmax = isempty(shown) ? 1.0 : maximum(shown.max_abs_log_ratio)
+    xs = shown[!, col]
+    xmax = isempty(shown) ? 1.0 : maximum(xs)
     with_nugrid_theme() do
         fig = CM.Figure(size = (1100, max(400, 24 * nrow(shown) + 120)))
-        ax = CM.Axis(fig[1, 1]; xlabel = "max |log10(X_var / X_base)|  (any isotope, any variant)", ylabel = "reaction",
+        xlabel = resid ? "max |(X_var − X_base) / X_base|  (any isotope, any variant)" :
+                         "max |log10(X_var / X_base)|  (any isotope, any variant)"
+        ax = CM.Axis(fig[1, 1]; xlabel, ylabel = "reaction", xscale = resid ? log10 : identity,
                      title = title, yticks = (1:nrow(shown), shown.reaction), yreversed = true)
 
-        CM.barplot!(ax, 1:nrow(shown), shown.max_abs_log_ratio; direction = :x, color = colors)
+        if resid
+            CM.barplot!(ax, 1:nrow(shown), xs; direction = :x, color = colors, fillto = RESIDUAL_THRESHOLD)
+        else
+            CM.barplot!(ax, 1:nrow(shown), xs; direction = :x, color = colors)
+        end
         for (i, lab) in enumerate(labels)
             isempty(lab) && continue
-            CM.text!(ax, shown.max_abs_log_ratio[i] + 0.02 * xmax, i; text = lab, align = (:left, :center), fontsize = 11)
+            CM.text!(ax, resid ? xs[i] * 1.15 : xs[i] + 0.02 * xmax, i; text = lab, align = (:left, :center), fontsize = 11)
         end
-        CM.xlims!(ax, 0, xmax * 1.9)
+        resid ? CM.xlims!(ax, RESIDUAL_THRESHOLD, xmax * 20) : CM.xlims!(ax, 0, xmax * 1.9)
         if show_legend
             present = [c for c in _CATEGORY_ORDER if c in categories]
             elems = [CM.PolyElement(color = _CATEGORY_COLOR[c]) for c in present]
             CM.axislegend(ax, elems, present; position = :rb)
+        end
+        fig
+    end
+end
+
+"""
+    ranking_scatter(ranked, tbl; title = "sensitivity ranking", min_abs_log_ratio = 0, show_legend = false,
+                    value = :log_ratio)
+
+Scatter version of [`ranking_barplot`](@ref): same reactions in the same order, but one
+point per affected isotope (its max |value| over the reaction's variants) instead of one
+bar per reaction, each labeled with the isotope's name. Point color is the isotope's Z
+(colorbar); reaction names are colored by rate-source category as the bars are.
+`value = :residual` plots max |(X_var − X_base)/X_base| on a log axis.
+"""
+function ranking_scatter(ranked, tbl; title = "sensitivity ranking", min_abs_log_ratio::Real = 0,
+                         show_legend::Bool = false, value::Symbol = :log_ratio)
+    col = _rank_column(value)
+    resid = value === :residual
+    shown = filter(:n_isotopes => >(0), ranked)
+    shown = filter(col => >(min_abs_log_ratio), shown)
+    pts = combine(groupby(filter(:reaction => in(Set(shown.reaction)), tbl), [:reaction, :isotope]),
+                  value => (x -> maximum(abs.(x))) => :x)
+    row = Dict(n => i for (i, n) in enumerate(shown.reaction))
+    pts.y = [row[n] for n in pts.reaction]
+    pts.Z = [Isotope(string(i)).Z for i in pts.isotope]
+    categories = reaction_category.(shown.source)
+    xmax = isempty(pts) ? 1.0 : maximum(pts.x)
+    with_nugrid_theme() do
+        fig = CM.Figure(size = (1300, max(400, 30 * nrow(shown) + 140)))
+        xlabel = resid ? "|(X_var − X_base) / X_base|  (max over the reaction's variants)" :
+                         "|log10(X_var / X_base)|  (max over the reaction's variants)"
+        ax = CM.Axis(fig[1, 1]; xlabel, ylabel = "reaction", xscale = resid ? log10 : identity, title,
+                     yticks = (1:nrow(shown), [CM.rich(n; color = _CATEGORY_COLOR[c]) for (n, c) in zip(shown.reaction, categories)]),
+                     yreversed = true)
+        CM.hlines!(ax, 1:nrow(shown); color = (:gray, 0.25), linewidth = 0.5)
+        sc = CM.scatter!(ax, pts.x, pts.y; color = pts.Z, colormap = :turbo, colorrange = (1, 20),
+                         markersize = 9, strokewidth = 0.5, strokecolor = :black)
+        # points of one row closer than `tol` (in axis units) share a single label, "O-17/O-18"
+        pos(x) = resid ? log10(x) : x
+        tol = resid ? 0.04 : 0.012 * xmax
+        for g in groupby(sort(pts, [:y, :x]), :y)
+            start = 1
+            for k in 1:nrow(g)
+                (k < nrow(g) && pos(g.x[k+1]) - pos(g.x[k]) < tol) && continue
+                CM.text!(ax, g.x[start], g.y[start] - 0.18; text = join(g.isotope[start:k], "/"),
+                         align = (:left, :bottom), fontsize = 8, rotation = pi / 5)
+                start = k + 1
+            end
+        end
+        resid ? CM.xlims!(ax, RESIDUAL_THRESHOLD * 0.8, xmax * 4) : CM.xlims!(ax, 0, xmax * 1.12)
+        CM.Colorbar(fig[1, 2], sc; label = "Z of affected isotope")
+        if show_legend
+            present = [c for c in _CATEGORY_ORDER if c in categories]
+            elems = [CM.PolyElement(color = _CATEGORY_COLOR[c]) for c in present]
+            CM.axislegend(ax, elems, present .* " (reaction name color)"; position = :rb)
         end
         fig
     end
@@ -202,7 +276,7 @@ _isotope_key(name) = (iso = Isotope(string(name)); (iso.A, iso.Z, iso.isomer))
 
 _fmt_factor(x) = (y = round(x; sigdigits = 6); isinteger(y) ? string(Int(y)) : string(y))
 
-"Column label for a variant: the sigma label for STARLIB, the actual factor (`×0.01`) for a flat ×F sweep."
+"Column label for a variant: the sigma label for STARLIB and per-reaction f.u. sweeps, the actual factor (`×0.01`) for a flat ×F sweep."
 function _iliadis_column(group, label, value)
     m = match(r"^flat ×([\d.]+)$", group)
     m === nothing && return label
@@ -219,8 +293,9 @@ Iliadis et al. (2002, Table 8)-style tables from a long table out of
 reactions ordered by their target's A and each reaction's isotopes by A, and one
 column per variant (`-2σ … +2σ` for STARLIB, the factor `×0.01 … ×100` for a flat
 sweep). A cell is `value` if that variant crossed the bar `tbl` was cut on, else 0.
+`fu` (reaction => factor uncertainty) adds an `f.u.` column to the non-STARLIB block.
 """
-function iliadis_table(tbl; value::Symbol = :residual)
+function iliadis_table(tbl; value::Symbol = :residual, fu = Dict{String,Float64}())
     blocks = Pair{String,DataFrame}[]
     for (name, in_block) in (("STARLIB", ==("STARLIB")), ("non-STARLIB", !=("STARLIB")))
         sub = filter(:group => in_block, tbl)
@@ -228,6 +303,8 @@ function iliadis_table(tbl; value::Symbol = :residual)
         sub.column = _iliadis_column.(sub.group, sub.variant, sub.value)
         columns = unique(sort(select(sub, :value, :column), :value).column)
         df = DataFrame(source = String[], reaction = String[], isotope = String[])
+        with_fu = name == "non-STARLIB" && !isempty(fu)
+        with_fu && (df[!, "f.u."] = Float64[])
         foreach(c -> df[!, c] = Float64[], columns)
         for reaction in sort(unique(sub.reaction); by = _target_key)
             rsub = filter(:reaction => ==(reaction), sub)
@@ -236,6 +313,7 @@ function iliadis_table(tbl; value::Symbol = :residual)
                 for r in eachrow(filter(:isotope => ==(iso), rsub))
                     row[r.column] = r[value]
                 end
+                with_fu && (row["f.u."] = round(fu[reaction]; sigdigits = 4))
                 push!(df, merge(row, Dict("source" => rsub.source[1], "reaction" => reaction, "isotope" => string(iso))))
             end
         end
@@ -260,7 +338,8 @@ function write_iliadis_table(path::AbstractString, blocks; title::AbstractString
     sl_quantity, fl_quantity = _ILIADIS_VALUE_HEADING[value]
     heading = Dict(
         "STARLIB" => "STARLIB $sl_quantity: σ = factor uncertainty (f.u.) [factored_rate = rate · f.u.^σ, σ = -2, -1, 1, 2]",
-        "non-STARLIB" => "non-STARLIB $fl_quantity: f = rate factor [factored_rate = rate · f]")
+        "non-STARLIB" => "non-STARLIB $fl_quantity: f = rate factor [factored_rate = rate · f]",
+        "non-STARLIB f.u." => "non-STARLIB $(replace(fl_quantity, "X_f" => "X_σ")): σ with a per-reaction f.u. (column f.u.) [factored_rate = rate · f.u.^σ, σ = -2, -1, 1, 2]")
     width = maximum(ncol(df) for (_, df) in blocks; init = 1)
     pad(cells) = join(_csv_cell.(vcat(cells, fill("", width - length(cells)))), ",")
     csv = path * ".csv"
@@ -268,7 +347,7 @@ function write_iliadis_table(path::AbstractString, blocks; title::AbstractString
         println(io, pad([title]))
         for (name, df) in blocks
             println(io, pad([""]))
-            println(io, pad([heading[name]]))
+            println(io, pad([heading["f.u." in names(df) ? name * " f.u." : name]]))
             println(io, pad(names(df)))
             previous = ""
             for r in eachrow(df)

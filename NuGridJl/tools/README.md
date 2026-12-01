@@ -185,10 +185,49 @@ from `x-time.dat`, so notebooks need no changes. The first/last iso_massf
 are kept so `build_decay_sweep.jl` still finds its runs and their final
 abundances.
 
-## Monte Carlo ensemble building
+## `build_sigma_sweep.jl`
 
-Not yet implemented here — the STARLIB Monte Carlo sampling itself already
-exists natively in `nuppn`'s Fortran physics engine (`starlib_mc_rfac`/
-`etr25_mc_rfac` + seed knobs in `ppn_physics.input`), so an ensemble builder
-just needs to vary those seeds across N run directories. Coming alongside the
-Monte Carlo analysis side of `NuGridJl` (deferred for now).
+±Nσ sweeps, one reaction at a time, using nuppn's own rate-uncertainty inputs (2026-11-14; needs a `ppn.exe`
+built with `physics/source/rate_uncertainty.F90`). A σ run differs from its baseline only by
+`rate_sigma_index(1) = <row>`, `rate_sigma(1) = σ` in `ppn_physics.input`. At every timestep nuppn multiplies that row by:
+- `fu(T9)^σ` for STARLIB/ETR25 rows (`STL01`/`STL02`), using the f.u. tabulated in the STARLIB file;
+- `(High/Adopted)(T9)^σ` for σ > 0 and `(Adopted/Low)(T9)^|σ|` for σ < 0 for NACRE rows (`NACRR`/`NAC2R`), from
+  `NPDATA/factor_uncertainty/`.
+
+Reactions are given by networksetup row (`--index`, `--index-file "name: index"`) or by STARLIB species tokens
+(`--reaction`, `--reactions-file "name: species,..."`, the old `sweep_lists/opt<N>_starlib.txt` format).
+For rows with no tabulated uncertainty, such as VITAL, JINA, Iliadis 2001 and weak rates, `--rate-index` /
+`--rate-index-file` with `--base-factor F` still writes a flat `rate_index`/`rate_factor` = F^σ.
+
+For each option, the tool:
+1. builds and runs one baseline `<out>/_baseline_opt<N>`. Each reaction's `baseline_opt<N>` is a symlink to it.
+2. resolves species tokens to rows in that baseline's `networksetup.txt`. It refuses any row that is off, or that comes
+   from a source with no tabulated uncertainty.
+3. runs all σ runs of all reactions in one parallel pool.
+4. checks every σ run's `rate_uncertainty_x.txt`: only the requested row (plus an isomer sibling nuppn ties to it) may have
+   x = σ.
+
+The layout is unchanged (`<name>/baseline_opt<N>/ppn`, `<name>/run_<σ>sigma_opt<N>/ppn`), so `sweep_common.jl`'s
+`sigma_variants` reads old and new sweeps alike. NPDATA is a plain symlink in every run, and no rate files are rewritten.
+The STARLIB-specific helpers `verify_starlib_factoring` and `starlib_fu_at` in `sweep_common.jl` look for a rewritten
+rate file, so they only work on old sweeps. For new sweeps, nuppn's `rate_uncertainty_x.txt` records what was applied.
+The pre-2026-11-14 tools, which rewrote STARLIB files, are kept in `../tools_backup_2026-11-14_pre_rate_sigma/`.
+
+```sh
+julia --project=. tools/build_sigma_sweep.jl co_nova/ppn sweep_opt2 --index-file sweep_lists/opt2_index.txt --options 2 -j 8
+julia --project=. tools/build_sigma_sweep.jl co_nova/ppn sweep_opt2_starlib --reactions-file sweep_lists/opt2_starlib.txt --options 2
+```
+
+## `build_mc_ensemble.jl`
+
+Monte Carlo ensemble with nuppn's sampler (`factor_uncertainty_mc = .true.`, `factor_uncertainty_mc_seed = k`).
+Each run draws x ~ N(0,1) once for every row with tabulated uncertainties (STARLIB/ETR25 and NACRE). Isomer branches
+share their x. Every run writes its x values to `rate_uncertainty_x.txt`.
+Layout: `<out>/baseline_opt<N>/ppn` and `<out>/mc_<seed>_opt<N>/ppn`.
+
+```sh
+julia --project=. tools/build_mc_ensemble.jl co_nova/ppn mc_opt2 --samples 1000 --options 2 -j 16 --pack
+```
+
+The older STARLIB-only sampler (`starlib_mc_rfac`) is legacy. Its seeding gives nearly the same first x for
+neighbouring seeds.

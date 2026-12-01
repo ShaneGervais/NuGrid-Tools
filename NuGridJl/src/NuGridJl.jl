@@ -31,6 +31,7 @@ include("theme.jl")
 include("io_ppn.jl")
 include("io_flux_h5.jl")
 include("io_network.jl")
+include("notation.jl")
 include("io_isotopedatabase.jl")
 include("run.jl")
 include("runset.jl")
@@ -71,6 +72,8 @@ export
     reactions, factors, sweep_run, sample,
     # charts
     abundance_chart, flux_chart, ratio_chart, residual_chart, changed_isotopes, abundance_vs_time,
+    # nuclear notation
+    reaction_notation, reaction_rich, reaction_segments, isotope_notation, isotope_rich,
     # network lookups
     reaction_by_index, reactions_for_isotope, describe_rate, self_loop_reactions,
     # NPDATA / REACLIB rate curves
